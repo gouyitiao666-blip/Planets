@@ -9,18 +9,52 @@ import {
   GLSL_NOISE3,
   GLSL_PLANET_SURFACE,
 } from './Planets'
+import { makeSaturnRing } from './planetMaterial'
+import {
+  makeGalaxy,
+  makeGalaxyGlows,
+  makeAndromeda,
+  makeTriangulum,
+  makeDwarfGalaxies,
+  GALAXY_R,
+  GALAXY_CENTER,
+  ANDROMEDA_CENTER,
+} from './Galaxy'
 
 const EARTH_TEX = 'https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg'
 const SUN_R = 1.7
 
 // orrery: sun at the origin, planets revolve on these orbit radii in the xz
 // plane, seen from an overhead angle so the rings read as gold ellipses
-// wide outer spacing so Saturn's rings never reach Jupiter/Uranus
-const ORBIT_R = [3.0, 4.0, 5.0, 6.0, 8.5, 12.7, 16.2, 18.4]
+// wide outer spacing so Saturn's rings never reach Jupiter/Uranus;
+// extra gap opened between Venus (4.0) and Earth (5.5)
+const ORBIT_R = [3.0, 4.0, 5.5, 6.6, 8.9, 12.9, 16.3, 18.5]
 const ORBIT_SPEED = ORBIT_R.map((r) => 0.2 * Math.pow(3.0 / r, 1.5))
 const THETA0 = [0.4, 1.3, 2.2, 3.1, 4.2, 5.3, 0.8, 2.7]
 const OVERVIEW = new THREE.Vector3(0, 15, 27)
 const OVERVIEW_LOOK = new THREE.Vector3(0, 0, 0)
+// cinematic "front" pose: sun pushed to the left, planets/orbits swept out
+// to the right, viewed low along the orbital plane (reference composition)
+const FRONT_POS = new THREE.Vector3(1, 9, 38)
+const FRONT_LOOK = new THREE.Vector3(3, -1, 0)
+const ORBIT_GOLD = new THREE.Color(0xc9a24b)
+const ORBIT_BLUE = new THREE.Color(0x2e8bff)
+// per-planet orbital inclination (radians) + tilt-axis azimuth → tilted 3D
+// orbits during the procession (unchanged geometry)
+const ORBIT_INCL = [0.06, 0.13, 0.04, 0.18, 0.09, 0.24, 0.4, 0.3]
+const ORBIT_AZI = [0.6, 2.1, 1.1, 3.6, 0.7, 4.3, 1.4, 5.1]
+const ORBIT_QUAT = ORBIT_INCL.map((inc, i) =>
+  new THREE.Quaternion().setFromAxisAngle(
+    new THREE.Vector3(Math.cos(ORBIT_AZI[i]), 0, Math.sin(ORBIT_AZI[i])),
+    inc,
+  ),
+)
+const IDENTITY_QUAT = new THREE.Quaternion()
+const PROCESSION_SPEED = 4.0 // world units/sec — cursor-steerable flight
+// the camera is locked to the sun (full follow) so the travelling system
+// never drifts off screen; the speed is read from the sun's spin, the dust
+// speed-streaks and the streaming stars
+const TRAIL_LEN = 480 // points per planet helical trail
 
 const STAR_COLORS = [
   [0.67, 0.75, 1.0], [0.79, 0.84, 1.0], [0.97, 0.97, 1.0], [1.0, 0.96, 0.92],
@@ -86,54 +120,11 @@ void main(){
 }
 `
 
-const RING_VERT = `
-varying vec2 vLocal;
-void main(){
-  vLocal = position.xy;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`
-
-const RING_FRAG = `
-precision highp float;
-varying vec2 vLocal;
-uniform float uInner;
-uniform float uOuter;
-uniform float uTime;
-uniform vec2 uLightLocal;
-uniform float uPlanetR;
-uniform float uReveal;
-${GLSL_NOISE3}
-void main(){
-  float e = length(vLocal);
-  if (e < uInner || e > uOuter) discard;
-  float x = (e - uInner) / (uOuter - uInner);
-  // C / B / (Cassini gap) / A ring architecture
-  float cR = 0.22 * smoothstep(0.02,0.10,x) * (1.0 - smoothstep(0.18,0.26,x));
-  float bR = 0.95 * smoothstep(0.27,0.33,x) * (1.0 - smoothstep(0.54,0.585,x));
-  float aR = 0.60 * smoothstep(0.65,0.69,x) * (1.0 - smoothstep(0.90,0.97,x));
-  float density = cR + bR + aR;
-  density *= 1.0 - 0.85 * smoothstep(0.795,0.805,x) * (1.0 - smoothstep(0.825,0.835,x)); // Encke gap
-  density *= 0.72 + 0.28 * fbm3(vec3(e*8.0, 0.0, 0.0));                                   // ringlets
-  float ang = atan(vLocal.y, vLocal.x);
-  float orbit = uTime * 0.25 / pow(max(e,0.5),1.5);                                       // Keplerian
-  float grain = vnoise(vec3(e*30.0, (ang - orbit)*8.0, 0.0));
-  density *= 0.6 + 0.5 * grain;
-  // planet shadow across the far side
-  float t = dot(vLocal, uLightLocal);
-  float perp = length(vLocal - uLightLocal * t);
-  float shadow = (t < 0.0 && perp < uPlanetR) ? smoothstep(uPlanetR, uPlanetR*0.5, perp) : 0.0;
-  vec3 icy = mix(vec3(0.72,0.63,0.50), vec3(0.92,0.89,0.82), smoothstep(0.27,0.585,x));
-  icy = mix(icy, vec3(0.80,0.78,0.74), smoothstep(0.65,0.9,x));
-  float a = clamp(density,0.0,1.0) * (1.0 - 0.85*shadow) * uReveal;
-  gl_FragColor = vec4(icy * (1.0 - 0.6*shadow), a);
-}
-`
-
 const SUN_FRAG = `
 precision highp float;
 varying vec3 vObjNormal;
 uniform float uTime;
+uniform float uBright;
 ${GLSL_NOISE3}
 vec3 ramp(float x){
   vec3 c1=vec3(0.35,0.04,0.0), c2=vec3(0.95,0.30,0.02), c3=vec3(1.0,0.65,0.10), c4=vec3(1.0,0.93,0.62);
@@ -151,7 +142,9 @@ void main(){
   // gentle, slow-drifting bright plage (no sudden flashes)
   float flare=pow(fbm3(p*2.0+vec3(0.0,0.0,uTime*0.18)),3.0)*0.9;
   col+=vec3(1.0,0.82,0.42)*flare;
-  gl_FragColor=vec4(col,1.0);
+  // uBright dims the sun in the procession so it reads as a rich warm star
+  // instead of a blown-out white glare
+  gl_FragColor=vec4(col*uBright,1.0);
 }
 `
 const SUN_VERT = `
@@ -192,9 +185,15 @@ export interface SceneControls {
   reduceMotion: boolean
 }
 
+export interface PlanetScreen {
+  x: number
+  y: number
+  r: number
+}
+
 export interface Scene3DHandle {
   onHoverChange: (i: number | null) => void
-  onSelect: (i: number | null) => void
+  onSelect: (i: number, screen: PlanetScreen) => void
   onEarthPick: (p: { lat: number; lng: number }) => void
   onReady: () => void
 }
@@ -202,29 +201,40 @@ export interface Scene3DHandle {
 export default function Scene3D({
   controlsRef,
   labelRefs,
+  markerRef,
   onHoverChange,
   onSelect,
   onEarthPick,
   onReady,
+  onSunToggle,
+  onGalaxy,
 }: {
   controlsRef: React.MutableRefObject<SceneControls>
   labelRefs: React.MutableRefObject<(HTMLDivElement | null)[]>
+  markerRef: React.MutableRefObject<HTMLDivElement | null>
   onHoverChange: (i: number | null) => void
-  onSelect: (i: number | null) => void
+  onSelect: (i: number, screen: PlanetScreen) => void
   onEarthPick: (p: { lat: number; lng: number }) => void
   onReady: () => void
+  onSunToggle: (active: boolean) => void
+  onGalaxy: (progress: number) => void
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
   // keep latest callbacks without re-running the effect
-  const cbs = useRef({ onHoverChange, onSelect, onEarthPick, onReady })
-  cbs.current = { onHoverChange, onSelect, onEarthPick, onReady }
+  const cbs = useRef({ onHoverChange, onSelect, onEarthPick, onReady, onSunToggle, onGalaxy })
+  cbs.current = { onHoverChange, onSelect, onEarthPick, onReady, onSunToggle, onGalaxy }
 
   useEffect(() => {
     const mount = mountRef.current
     if (!mount) return
 
     const scene = new THREE.Scene()
-    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 200)
+    // everything that travels together in the procession (sun, planets, orbits,
+    // moon, embers) lives in this group; stars/meteors stay in world space so
+    // they stream past as the group moves left (the helical-model motion cue)
+    const systemGroup = new THREE.Group()
+    scene.add(systemGroup)
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 6000)
     camera.position.copy(OVERVIEW)
 
     let renderer: THREE.WebGLRenderer
@@ -251,13 +261,14 @@ export default function Scene3D({
 
     PLANETS.forEach((p, i) => {
       const group = new THREE.Group()
+      // starts flat; the orbital tilt eases in only during the procession
       group.position.set(
         Math.cos(THETA0[i]) * ORBIT_R[i],
         0,
         Math.sin(THETA0[i]) * ORBIT_R[i],
       )
       group.rotation.z = (p.tilt * Math.PI) / 180
-      scene.add(group)
+      systemGroup.add(group)
 
       // lit by the central sun; direction refreshed each frame as it orbits
       const lightDir = new THREE.Vector3(-1, 0, 0).normalize()
@@ -287,56 +298,13 @@ export default function Scene3D({
       mesh.userData.index = i
       group.add(mesh)
 
-      // Saturn's rings
+      // Saturn's rings — banded C/B/A shader disc; its own procedural grain
+      // already carries a fine Keplerian shear, so no separate rock particles
       if (p.type === 4) {
-        const inner = p.radius * 1.2
-        const outer = p.radius * 1.5
-        const ringGeo = new THREE.RingGeometry(inner, outer, 128, 1)
-        const lightLocal = new THREE.Vector2(lightDir.x, -lightDir.z).normalize()
-        const ringMat = new THREE.ShaderMaterial({
-          vertexShader: RING_VERT,
-          fragmentShader: RING_FRAG,
-          transparent: true,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-          uniforms: {
-            uInner: { value: inner },
-            uOuter: { value: outer },
-            uTime: { value: 0 },
-            uLightLocal: { value: lightLocal },
-            uPlanetR: { value: p.radius },
-            uReveal: { value: 1 },
-          },
-        })
-        const ring = new THREE.Mesh(ringGeo, ringMat)
-        ring.rotation.x = -Math.PI / 2
+        const { mesh: ring, mat: ringMat } = makeSaturnRing(p.radius)
+        ringMat.uniforms.uLightLocal.value.set(lightDir.x, -lightDir.z).normalize()
         group.add(ring)
         mesh.userData.ringMat = ringMat
-
-        // discrete ring "rocks" that visibly revolve around Saturn
-        const ROCK_N = 320
-        const rp = new Float32Array(ROCK_N * 3)
-        for (let k = 0; k < ROCK_N; k++) {
-          const rr = inner + Math.random() * (outer - inner)
-          const a = Math.random() * Math.PI * 2
-          rp[k * 3] = Math.cos(a) * rr
-          rp[k * 3 + 1] = Math.sin(a) * rr
-          rp[k * 3 + 2] = (Math.random() - 0.5) * 0.04 * p.radius
-        }
-        const rockGeo = new THREE.BufferGeometry()
-        rockGeo.setAttribute('position', new THREE.BufferAttribute(rp, 3))
-        const rockMat = new THREE.PointsMaterial({
-          color: 0xe8d8b4,
-          size: 0.05,
-          transparent: true,
-          opacity: 0.9,
-          sizeAttenuation: true,
-          depthWrite: false,
-        })
-        const rocks = new THREE.Points(rockGeo, rockMat)
-        rocks.rotation.x = -Math.PI / 2
-        group.add(rocks)
-        mesh.userData.rocks = rocks
       }
 
       planetGroups.push(group)
@@ -348,7 +316,9 @@ export default function Scene3D({
     // threading its planet, lying in the orbital (xz) plane → seen nearly
     // edge-on they read as elegant gold arcs sweeping behind the worlds
     const orbitGroup = new THREE.Group()
-    scene.add(orbitGroup)
+    systemGroup.add(orbitGroup)
+    const orbitMats: THREE.LineBasicMaterial[] = []
+    const orbitLines: THREE.Line[] = []
     ORBIT_R.forEach((r) => {
       const seg = 320
       const pts = new Float32Array((seg + 1) * 3)
@@ -361,13 +331,16 @@ export default function Scene3D({
       const g = new THREE.BufferGeometry()
       g.setAttribute('position', new THREE.BufferAttribute(pts, 3))
       const m = new THREE.LineBasicMaterial({
-        color: 0xc9a24b,
+        color: ORBIT_GOLD.clone(),
         transparent: true,
         opacity: 0.14,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       })
-      orbitGroup.add(new THREE.Line(g, m))
+      orbitMats.push(m)
+      const line = new THREE.Line(g, m) // flat; tilt eases in during procession
+      orbitLines.push(line)
+      orbitGroup.add(line)
     })
 
     // Earth texture (progressive)
@@ -401,21 +374,22 @@ export default function Scene3D({
       },
     })
     const moon = new THREE.Mesh(sphereGeo, moonMat)
-    moon.scale.setScalar(0.16)
-    scene.add(moon)
-    const moonR = PLANETS[earthIndex].radius * 2.0 + 0.35
+    moon.scale.setScalar(0.14)
+    systemGroup.add(moon)
+    // sit the Moon close to Earth
+    const moonR = PLANETS[earthIndex].radius * 1.25 + 0.12
     let moonAngle = 0
 
     /* --------------------------------- sun --------------------------------- */
     const sunMat = new THREE.ShaderMaterial({
       vertexShader: SUN_VERT,
       fragmentShader: SUN_FRAG,
-      uniforms: { uTime: { value: 0 } },
+      uniforms: { uTime: { value: 0 }, uBright: { value: 1 } },
     })
     const sun = new THREE.Mesh(sphereGeo, sunMat)
     sun.scale.setScalar(SUN_R)
     sun.position.copy(sunPos)
-    scene.add(sun)
+    systemGroup.add(sun)
 
     // soft ambient glow halo behind the sun (billboard, no hard edge)
     const glowMat = new THREE.ShaderMaterial({
@@ -434,7 +408,55 @@ export default function Scene3D({
     })
     const glow = new THREE.Mesh(new THREE.PlaneGeometry(SUN_R * 6, SUN_R * 6), glowMat)
     glow.position.copy(sunPos)
-    scene.add(glow)
+    systemGroup.add(glow)
+
+    // horizontal lens-flare beam (only visible in the cinematic "front" view)
+    const beamMat = new THREE.ShaderMaterial({
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+      fragmentShader: `
+        precision highp float; varying vec2 vUv; uniform float uT; uniform float uTime;
+        float h21(vec2 p){ p = fract(p*vec2(123.34, 456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
+        float n1(float x){ float i = floor(x); float f = fract(x); f = f*f*(3.0-2.0*f);
+          return mix(h21(vec2(i, 7.0)), h21(vec2(i+1.0, 7.0)), f); }
+        void main(){
+          float x = vUv.x - 0.5, y = vUv.y - 0.5;
+          // living wake: organic solar flicker, breathing tail, interference
+          // ripples of energy streaming back along it, and slowly rotating
+          // flare rays around the pulsing core
+          float flick = 0.85 + 0.5 * (n1(uTime * 3.0) - 0.5) + 0.2 * (n1(uTime * 11.0) - 0.5);
+          float tail = 2.6 - 1.1 * sin(uTime * 0.9);
+          float xf = x < 0.0 ? x * x * tail : x * x * 24.0;
+          float flow = 0.65
+            + 0.4 * sin(x * 26.0 + uTime * 6.5)
+            + 0.22 * sin(x * 55.0 - uTime * 9.5);
+          flow = max(flow, 0.0) * (x < 0.0 ? 1.0 : 0.4) + (x < 0.0 ? 0.0 : 0.5);
+          float streak = exp(-y*y*(300.0 + 90.0 * sin(uTime * 1.3))) * exp(-xf) * flow;
+          float pulse = 1.0 + 0.18 * sin(uTime * 2.1) + 0.1 * sin(uTime * 5.3 + 1.7);
+          float core = exp(-(x*x*(46.0 - 12.0 * sin(uTime * 1.7)) + y*y*230.0)) * pulse;
+          float halo = exp(-(x*x*6.0 + y*y*85.0)) * (0.4 + 0.12 * sin(uTime * 3.2 + 0.8));
+          // rotating lens-flare rays around the sun
+          float ang = atan(y * 4.2, x);
+          float rays = pow(abs(sin(ang * 3.0 + uTime * 0.75)), 10.0)
+            * exp(-(x*x*30.0 + y*y*150.0)) * 0.9;
+          float a = (streak * 0.5 + core * 0.9 + halo * 0.4 + rays) * uT * flick;
+          vec3 gold = vec3(1.0, 0.75, 0.4);
+          vec3 amber = vec3(1.0, 0.88, 0.6);
+          vec3 warmWhite = vec3(1.0, 0.97, 0.9);
+          vec3 col = mix(gold, amber, clamp(streak * 1.2, 0.0, 1.0));
+          col = mix(col, warmWhite, clamp((core + rays) * 1.2, 0.0, 1.0));
+          gl_FragColor = vec4(col * a, a);
+        }`,
+      uniforms: { uT: { value: 0 }, uTime: { value: 0 } },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+    // scene-level (not in systemGroup): repositioned every frame at the sun,
+    // trailing slightly behind the travel direction so the wake reads as a
+    // heading indicator
+    const beam = new THREE.Mesh(new THREE.PlaneGeometry(34, 8), beamMat)
+    beam.position.copy(sunPos)
+    scene.add(beam)
 
     // Spline-style ember cloud: a dense churn of warm glowing particles,
     // thickest at the surface and thinning outward, per-particle size/alpha
@@ -515,7 +537,7 @@ export default function Scene3D({
       depthWrite: false,
     })
     const embers = new THREE.Points(emberGeo, emberMat)
-    scene.add(embers)
+    systemGroup.add(embers)
 
     /* ------------------------------- starfield ----------------------------- */
     const STAR_N = 2400
@@ -595,6 +617,253 @@ export default function Scene3D({
     }
     let nextMeteor = 2 + Math.random() * 3
 
+    // planet helical trails — world-space fading lines, only during procession
+    const trails: {
+      line: THREE.Line
+      pos: Float32Array
+      geo: THREE.BufferGeometry
+      mat: THREE.LineBasicMaterial
+    }[] = []
+    for (let i = 0; i < PLANETS.length; i++) {
+      const pos = new Float32Array(TRAIL_LEN * 3)
+      const col = new Float32Array(TRAIL_LEN * 3)
+      for (let k = 0; k < TRAIL_LEN; k++) {
+        const f = k / (TRAIL_LEN - 1) // 0 oldest (dark) → 1 newest (bright)
+        const g = f * f // sharper fade toward the tail
+        col[k * 3] = 0.55 * g
+        col[k * 3 + 1] = 0.85 * g
+        col[k * 3 + 2] = 1.0 * f
+      }
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
+      const mat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+      const line = new THREE.Line(geo, mat)
+      line.frustumCulled = false
+      scene.add(line) // world space — trails stay put as the system moves on
+      trails.push({ line, pos, geo, mat })
+    }
+    let trailsPrimed = false
+
+    // motion dust — near world-space motes that stream past the locked camera
+    // during the procession, selling the sensation of travel
+    const DUST_N = 340
+    const DUST_AHEAD = 44
+    const DUST_BEHIND = 22
+    const DUST_SPAN = DUST_AHEAD + DUST_BEHIND
+    const dustPos = new Float32Array(DUST_N * 3)
+    for (let i = 0; i < DUST_N; i++) {
+      dustPos[i * 3] = -DUST_BEHIND + Math.random() * DUST_SPAN
+      dustPos[i * 3 + 1] = (Math.random() - 0.5) * 22
+      dustPos[i * 3 + 2] = (Math.random() - 0.5) * 36
+    }
+    const dustGeo = new THREE.BufferGeometry()
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3))
+    // horizontal streak sprite → each mote renders as a speed-line
+    const dustCanvas = document.createElement('canvas')
+    dustCanvas.width = 96
+    dustCanvas.height = 32
+    const dctx = dustCanvas.getContext('2d')!
+    dctx.translate(48, 16)
+    dctx.scale(1, 0.16)
+    const dgrad = dctx.createRadialGradient(0, 0, 0, 0, 0, 46)
+    dgrad.addColorStop(0, 'rgba(255,255,255,1)')
+    dgrad.addColorStop(0.5, 'rgba(210,225,255,0.5)')
+    dgrad.addColorStop(1, 'rgba(170,205,255,0)')
+    dctx.fillStyle = dgrad
+    dctx.beginPath()
+    dctx.arc(0, 0, 46, 0, Math.PI * 2)
+    dctx.fill()
+    const dustMat = new THREE.PointsMaterial({
+      map: new THREE.CanvasTexture(dustCanvas),
+      size: 0.5,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      sizeAttenuation: true,
+    })
+    const dust = new THREE.Points(dustGeo, dustMat)
+    dust.frustumCulled = false
+    scene.add(dust) // world space — streams past as the camera travels
+
+    /* ------------------ galaxy (revealed by scrolling out) ----------------- */
+    const galaxy = makeGalaxy()
+    scene.add(galaxy.points)
+    // luxe glows: golden core, champagne disk halo, Orion-spur nebula wisps —
+    // children of the galaxy points so they share its placement and tilt
+    const glows = makeGalaxyGlows()
+    galaxy.points.add(glows.group)
+
+    // further out still: the Local Group — Andromeda, Triangulum, and a
+    // scatter of dwarf companions. Real perspective size-attenuation means
+    // these (and eventually the Milky Way itself) shrink to faint smudges
+    // as the camera pulls back — no manual scale hacks needed.
+    const andromeda = makeAndromeda()
+    const triangulum = makeTriangulum()
+    const dwarfs = makeDwarfGalaxies()
+    scene.add(andromeda.points, triangulum.points, dwarfs.points)
+
+    // "You are here" gold glow marker at the world origin (the solar system)
+    const markCanvas = document.createElement('canvas')
+    markCanvas.width = markCanvas.height = 64
+    const mctx = markCanvas.getContext('2d')!
+    const mg = mctx.createRadialGradient(32, 32, 0, 32, 32, 32)
+    mg.addColorStop(0, 'rgba(255,240,200,1)')
+    mg.addColorStop(0.4, 'rgba(201,162,75,0.7)')
+    mg.addColorStop(1, 'rgba(201,162,75,0)')
+    mctx.fillStyle = mg
+    mctx.fillRect(0, 0, 64, 64)
+    const markerSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: new THREE.CanvasTexture(markCanvas),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        depthTest: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    markerSprite.scale.setScalar(6)
+    scene.add(markerSprite)
+
+    /* ----------- the Big Bang (scroll up: genesis of the system) ----------- */
+    // one particle cloud plays all five acts: singularity flash → swirling
+    // expansion → cooling into a spinning protoplanetary disk → ring-by-ring
+    // accretion into the sun + 8 planets → today's orrery fades back in
+    const BANG_N = 9000
+    const BANG_D = 8 // seconds
+    const bangDir = new Float32Array(BANG_N * 3)
+    const bangSpeed = new Float32Array(BANG_N)
+    const bangPhi = new Float32Array(BANG_N)
+    const bangRing = new Float32Array(BANG_N)
+    const bangYJit = new Float32Array(BANG_N)
+    const bangBody = new Uint8Array(BANG_N)
+    const bangOff = new Float32Array(BANG_N * 3)
+    const bangPosArr = new Float32Array(BANG_N * 3)
+    const bangCol = new Float32Array(BANG_N * 3)
+    const bangSize = new Float32Array(BANG_N)
+    // body pick: the proto-sun takes ~28%, planets share the rest by mass-ish
+    const bodyRad = [SUN_R * 0.75, ...PLANETS.map((p) => p.radius * 0.85)]
+    const wRaw = PLANETS.map((p) => Math.pow(p.radius, 1.5))
+    const wSum = wRaw.reduce((a, b) => a + b, 0)
+    for (let i = 0; i < BANG_N; i++) {
+      const u = Math.random() * 2 - 1
+      const th = Math.random() * Math.PI * 2
+      const s = Math.sqrt(1 - u * u)
+      bangDir[i * 3] = s * Math.cos(th)
+      bangDir[i * 3 + 1] = u
+      bangDir[i * 3 + 2] = s * Math.sin(th)
+      // slow enough that the fireball grows in front of the camera (at ~31
+      // units away) instead of engulfing it
+      bangSpeed[i] = 5 + Math.random() * 12
+      bangPhi[i] = Math.random() * Math.PI * 2
+      bangYJit[i] = (Math.random() - 0.5) * 1.2
+      // assign a destination body
+      let b = 0
+      if (Math.random() > 0.28) {
+        let r = Math.random() * wSum
+        b = 1
+        for (let k = 0; k < wRaw.length; k++) {
+          r -= wRaw[k]
+          if (r <= 0) {
+            b = k + 1
+            break
+          }
+        }
+      }
+      bangBody[i] = b
+      bangRing[i] = b === 0 ? 0.3 + Math.random() * 1.1 : ORBIT_R[b - 1] + (Math.random() - 0.5) * 1.6
+      // resting spot inside the body
+      const u2 = Math.random() * 2 - 1
+      const t2 = Math.random() * Math.PI * 2
+      const s2 = Math.sqrt(1 - u2 * u2) * Math.cbrt(Math.random())
+      bangOff[i * 3] = s2 * Math.cos(t2)
+      bangOff[i * 3 + 1] = u2 * Math.cbrt(Math.random())
+      bangOff[i * 3 + 2] = s2 * Math.sin(t2)
+      const col = b === 0 ? [1.0, 0.8, 0.45] : PLANETS[b - 1].colorA
+      bangCol[i * 3] = col[0]
+      bangCol[i * 3 + 1] = col[1]
+      bangCol[i * 3 + 2] = col[2]
+      bangSize[i] = 0.35 + Math.pow(Math.random(), 2) * 1.5
+    }
+    const bangGeo = new THREE.BufferGeometry()
+    bangGeo.setAttribute('position', new THREE.BufferAttribute(bangPosArr, 3))
+    bangGeo.setAttribute('aColor', new THREE.BufferAttribute(bangCol, 3))
+    bangGeo.setAttribute('aSize', new THREE.BufferAttribute(bangSize, 1))
+    const bangMat = new THREE.ShaderMaterial({
+      vertexShader: `
+        attribute float aSize; attribute vec3 aColor; varying vec3 vColor;
+        uniform float uPx; uniform float uMix;
+        void main(){
+          vColor = mix(vec3(1.0, 0.93, 0.78), aColor, uMix);
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mv;
+          gl_PointSize = min(aSize * uPx / max(-mv.z, 0.1), 9.0);
+        }`,
+      fragmentShader: `
+        precision highp float; varying vec3 vColor; uniform float uOpacity;
+        void main(){
+          vec2 d = gl_PointCoord - 0.5;
+          float a = pow(smoothstep(0.5, 0.0, length(d)), 1.6);
+          gl_FragColor = vec4(vColor, a * uOpacity);
+        }`,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      uniforms: { uPx: { value: 1 }, uMix: { value: 0 }, uOpacity: { value: 0 } },
+    })
+    const bangPoints = new THREE.Points(bangGeo, bangMat)
+    bangPoints.frustumCulled = false
+    bangPoints.visible = false
+    scene.add(bangPoints)
+    // the blinding birth flash + an expanding shock ring
+    const mkRadialTex = (stops: [number, string][]) => {
+      const cv = document.createElement('canvas')
+      cv.width = cv.height = 128
+      const ctx = cv.getContext('2d')!
+      const gr = ctx.createRadialGradient(64, 64, 0, 64, 64, 64)
+      stops.forEach(([o, c]) => gr.addColorStop(o, c))
+      ctx.fillStyle = gr
+      ctx.fillRect(0, 0, 128, 128)
+      return new THREE.CanvasTexture(cv)
+    }
+    const flashSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: mkRadialTex([
+          [0, 'rgba(255,252,240,1)'],
+          [0.3, 'rgba(255,230,180,0.8)'],
+          [1, 'rgba(255,200,120,0)'],
+        ]),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    scene.add(flashSprite)
+    const shockSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: mkRadialTex([
+          [0, 'rgba(255,220,160,0)'],
+          [0.82, 'rgba(255,225,170,0)'],
+          [0.9, 'rgba(255,235,195,0.85)'],
+          [1, 'rgba(255,220,160,0)'],
+        ]),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    )
+    scene.add(shockSprite)
+
     /* ------------------------------- bloom --------------------------------- */
     let composer: EffectComposer | null = null
     try {
@@ -619,6 +888,11 @@ export default function Scene3D({
       moonMat.uniforms.uResolution.value.set(w * dpr, h * dpr)
       starMat.uniforms.uPx.value = h * dpr * 0.5
       emberMat.uniforms.uPx.value = h * dpr * 0.5
+      galaxy.mat.uniforms.uPx.value = h * dpr * 0.5
+      andromeda.mat.uniforms.uPx.value = h * dpr * 0.5
+      triangulum.mat.uniforms.uPx.value = h * dpr * 0.5
+      dwarfs.mat.uniforms.uPx.value = h * dpr * 0.5
+      bangMat.uniforms.uPx.value = h * dpr * 0.5
     }
     resize()
     window.addEventListener('resize', resize)
@@ -628,8 +902,8 @@ export default function Scene3D({
     controls.enableDamping = true
     controls.dampingFactor = 0.08
     controls.enablePan = false
+    controls.enableZoom = false // wheel drives the cosmic zoom instead
     controls.rotateSpeed = 0.5
-    controls.zoomSpeed = 0.7
     controls.minDistance = 8
     controls.maxDistance = 60
     controls.minPolarAngle = 0.18
@@ -637,10 +911,70 @@ export default function Scene3D({
     controls.target.copy(OVERVIEW_LOOK)
     controls.update()
 
+    /* -------------------- cosmic zoom (scroll → galaxy) -------------------- */
+    // galaxyTarget accumulates from the wheel; galaxyT eases toward it.
+    // Three chapters share the 0..2 range: 0→1 solar system → the Orion Arm
+    // → the whole Milky Way; 1→2 Milky Way → the Local Group.
+    let galaxyTarget = 0
+    let galaxyT = 0
+    let lastGalaxy = -1
+    // the Big Bang cinematic: charged by scrolling up at the overview, then
+    // plays start-to-finish on its own clock
+    let bangPhase: 'idle' | 'run' = 'idle'
+    let bangT = 0
+    let bangCharge = 0
+    let lastBangRep = 0
+    // stage 1: dropped INSIDE the galaxy, hovering over our own arm (the arm
+    // pattern is phase-aligned in Galaxy.ts so a band genuinely threads the
+    // solar position) and looking down its length — one stretch of the Milky
+    // Way recedes through the frame, core well off-screen, and the gold
+    // marker sits embedded in the star river saying "you are here".
+    const ORION_POS = new THREE.Vector3(2, 20, -18)
+    const ORION_LOOK = new THREE.Vector3(1, -5, 15)
+    // stage 2: pulled back far enough to see the whole spiral, 3/4 view
+    const GALAXY_POS = GALAXY_CENTER.clone().add(
+      new THREE.Vector3(0, GALAXY_R * 1.15, GALAXY_R * 1.6),
+    )
+    // stage 3: pulled back far enough to frame the Milky Way + Andromeda —
+    // retreat perpendicular to the line between them (plus some lift) so
+    // both endpoints actually land inside the camera frustum, rather than an
+    // arbitrary offset that might point the camera away from either galaxy
+    const LG_MID = GALAXY_CENTER.clone().add(ANDROMEDA_CENTER).multiplyScalar(0.5)
+    const LG_SEP = ANDROMEDA_CENTER.clone().sub(GALAXY_CENTER)
+    const LG_PERP = new THREE.Vector3()
+      .crossVectors(LG_SEP, new THREE.Vector3(0, 1, 0))
+      .normalize()
+    const LG_POS = LG_MID.clone()
+      .addScaledVector(LG_PERP, 2700)
+      .add(new THREE.Vector3(0, 780, 0))
+    const LG_LOOK = LG_MID.clone()
+    const onWheel = (e: WheelEvent) => {
+      // overview only — never fight the procession or a planet drop
+      if (frontMode) return
+      e.preventDefault()
+      if (bangPhase === 'run') return // the genesis plays out uninterrupted
+      if (e.deltaY < 0 && galaxyTarget <= 0.001 && galaxyT < 0.02) {
+        // scrolling up at the overview charges a rewind to the beginning
+        bangCharge += -e.deltaY
+        if (bangCharge > 130 && !reduce()) {
+          bangCharge = 0
+          bangPhase = 'run'
+          bangT = 0
+          bangPoints.visible = true
+        }
+        return
+      }
+      galaxyTarget = Math.max(0, Math.min(2, galaxyTarget + e.deltaY * 0.0008))
+    }
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false })
+
     /* ----------------------------- interaction ----------------------------- */
     const raycaster = new THREE.Raycaster()
     const ndc = new THREE.Vector2()
     let hovered: number | null = null
+    // cinematic "planets to the front" view (deep-linkable via ?front=1)
+    let frontMode = new URLSearchParams(window.location.search).get('front') === '1'
+    if (frontMode) setTimeout(() => cbs.current.onSunToggle(true), 0)
     const drag = { down: false, moved: 0, x: 0, y: 0, vx: 0, vy: 0 }
 
     const setNDC = (e: PointerEvent) => {
@@ -676,6 +1010,10 @@ export default function Scene3D({
         if (sel != null) {
           planetGroups[sel].rotation.y += dx * 0.01
           drag.vx = dx * 0.01
+        } else if (frontMode) {
+          // drag orbits the view around the travelling system
+          viewYaw -= dx * 0.005
+          viewPitch = THREE.MathUtils.clamp(viewPitch + dy * 0.004, -0.4, 0.9)
         }
         drag.x = e.clientX
         drag.y = e.clientY
@@ -691,9 +1029,20 @@ export default function Scene3D({
     const onPointerUp = (e: PointerEvent) => {
       if (!drag.down) return
       drag.down = false
+      if (galaxyT > 0.15) return // zoomed out to the galaxy — ignore clicks
+      if (bangPhase !== 'idle') return // genesis in progress — ignore clicks
       if (drag.moved < 6) {
         setNDC(e)
         const sel = controlsRef.current.selected
+        // clicking the sun toggles the cinematic front view
+        raycaster.setFromCamera(ndc, camera)
+        const sunHit = raycaster.intersectObject(sun, false)[0]
+        if (sunHit && sel == null) {
+          frontMode = !frontMode
+          cbs.current.onSunToggle(frontMode)
+          return
+        }
+        if (frontMode) return // ignore planet clicks in the cinematic view
         const hit = pickPlanet()
         if (sel != null && PLANETS[sel].type === 2 && hit === sel) {
           // Earth in focus: pick lat/lng from the sphere UV
@@ -705,7 +1054,22 @@ export default function Scene3D({
             cbs.current.onEarthPick({ lat, lng })
           }
         } else if (sel == null && hit != null) {
-          cbs.current.onSelect(hit)
+          // report the clicked planet's on-screen position + radius so the drop
+          // transition can start exactly where it sits
+          const rect = renderer.domElement.getBoundingClientRect()
+          const g = planetGroups[hit]
+          const wp = g.getWorldPosition(new THREE.Vector3())
+          const proj = wp.clone().project(camera)
+          const sx = rect.left + (proj.x * 0.5 + 0.5) * rect.width
+          const sy = rect.top + (-proj.y * 0.5 + 0.5) * rect.height
+          // world-radius → screen px via an offset point one radius up
+          const edge = wp
+            .clone()
+            .add(camera.up.clone().multiplyScalar(PLANETS[hit].radius))
+            .project(camera)
+          const ey = rect.top + (-edge.y * 0.5 + 0.5) * rect.height
+          const sr = Math.max(18, Math.abs(sy - ey))
+          cbs.current.onSelect(hit, { x: sx, y: sy, r: sr })
         }
       }
     }
@@ -717,10 +1081,27 @@ export default function Scene3D({
 
     /* ------------------------------- loop ---------------------------------- */
     const camPos = new THREE.Vector3().copy(OVERVIEW)
+    const camLook = new THREE.Vector3().copy(OVERVIEW_LOOK)
     const desiredPos = new THREE.Vector3()
+    const desiredLook = new THREE.Vector3()
+    const drift = new THREE.Vector3()
+    // procession heading, steered by the cursor while the sun-click
+    // cinematic is active; drag orbits the view offset around the fleet
+    const processionDir = new THREE.Vector3(1, 0, 0)
+    const steerAxis = new THREE.Vector3()
+    const WORLD_UP = new THREE.Vector3(0, 1, 0)
+    let viewYaw = 0
+    let viewPitch = 0
+    const viewOff = new THREE.Vector3()
+    const lookOff = new THREE.Vector3()
+    const orbitAxis = new THREE.Vector3()
+    const beamDir = new THREE.Vector3()
     const tmp = new THREE.Vector3()
+    const tmpOrbit = new THREE.Vector3()
+    const tmpQuat = new THREE.Quaternion()
     const proj = new THREE.Vector3()
     const smoothCursor = new THREE.Vector2(-9999, -9999)
+    let frontT = 0 // 0 orrery … 1 cinematic front view
 
     let ready = false
     // labels appear at rest after a real-time beat (robust to clock stalls)
@@ -747,14 +1128,21 @@ export default function Scene3D({
       planetMats.forEach((m, i) => {
         m.uniforms.uCursor.value.copy(smoothCursor)
         const sel = selected === i
-        // orbital revolution about the sun (focused planet nearly pauses)
-        orbitAngle[i] += ORBIT_SPEED[i] * (sel ? 0.12 : 1) * (rm ? 0 : 1) * dt
+        // orbital revolution; spun up hard during the procession so the planets
+        // whip around and trace pronounced corkscrew coils behind the sun
+        const procSpin = 1 + frontT * 4
+        orbitAngle[i] += ORBIT_SPEED[i] * (sel ? 0.12 : procSpin) * (rm ? 0 : 1) * dt
         const g = planetGroups[i]
-        g.position.set(
-          Math.cos(orbitAngle[i]) * ORBIT_R[i],
-          0,
-          Math.sin(orbitAngle[i]) * ORBIT_R[i],
-        )
+        // orbital plane tilt eases in with the procession (flat in the atlas)
+        tmpQuat.slerpQuaternions(IDENTITY_QUAT, ORBIT_QUAT[i], frontT)
+        tmpOrbit
+          .set(
+            Math.cos(orbitAngle[i]) * ORBIT_R[i],
+            0,
+            Math.sin(orbitAngle[i]) * ORBIT_R[i],
+          )
+          .applyQuaternion(tmpQuat)
+        g.position.copy(tmpOrbit)
         // sunlight direction (from the central sun to this world)
         m.uniforms.uLightDir.value.copy(g.position).multiplyScalar(-1).normalize()
         // hover zoom: gently scale the whole world (mesh + rings) up
@@ -776,8 +1164,6 @@ export default function Scene3D({
           ringMat.uniforms.uTime.value = t
           ringMat.uniforms.uLightLocal.value.set(-g.position.x, g.position.z).normalize()
         }
-        const rocks = planetMeshes[i].userData.rocks as THREE.Points | undefined
-        if (rocks && !rm) rocks.rotation.z += dt * 0.18
       })
 
       // the Moon revolves around Earth
@@ -792,6 +1178,10 @@ export default function Scene3D({
       moonMat.uniforms.uLightDir.value.set(-mx, -my, -mz).normalize()
 
       sunMat.uniforms.uTime.value = rm ? 0 : t
+      // the sun rotates on its own axis (real physics)
+      sun.rotation.y += (rm ? 0 : dt) * 0.14
+      // sun keeps its normal (atlas) brightness in the procession
+      sunMat.uniforms.uBright.value = 1
       glow.lookAt(camera.position)
       starMat.uniforms.uTime.value = rm ? 0 : t
       if (!rm) stars.rotation.y += dt * 0.006
@@ -856,8 +1246,252 @@ export default function Scene3D({
         })
       }
 
-      // camera: fly-to focused planet (controls off), else free orbit
-      if (selected != null) {
+      // ease the cinematic transition + drive its visuals
+      frontT += ((frontMode ? 1 : 0) - frontT) * Math.min(1, dt * 2.2)
+      // the "middle light" beam kept low & elegant (the sun itself stays
+      // bright). It trails a touch behind the sun and its long axis is
+      // aligned with the on-screen projection of the heading, so the wake
+      // itself tells you which way the fleet is flying.
+      const beamOn = frontT < 0.001 ? 0 : frontT * 0.33
+      beamMat.uniforms.uT.value = beamOn
+      const bt = rm ? 0 : t
+      beamMat.uniforms.uTime.value = bt
+      // the whole flare breathes too — geometric pulse on top of the shader
+      beam.scale.set(1 + 0.08 * Math.sin(bt * 1.3), 1 + 0.14 * Math.sin(bt * 2.4 + 1), 1)
+      beam.position.copy(systemGroup.position).addScaledVector(processionDir, -3 * frontT)
+      beam.lookAt(camera.position)
+      beamDir.copy(processionDir).transformDirection(camera.matrixWorldInverse)
+      beam.rotateZ(Math.atan2(beamDir.y, beamDir.x))
+      // tilt the whole system as the procession engages so the orbital plane
+      // is steeply inclined to the travel direction → planets spiral behind the
+      // sun in pronounced corkscrew helices (the DjSadhu helical-model look)
+      systemGroup.rotation.z = frontT * 0.7
+      // orbits shift gold → glowing blue and brighten in the front view
+      for (let oi = 0; oi < orbitMats.length; oi++) {
+        orbitMats[oi].color.copy(ORBIT_GOLD).lerp(ORBIT_BLUE, frontT)
+        orbitMats[oi].opacity = 0.14 + frontT * 0.45
+        orbitLines[oi].quaternion.slerpQuaternions(IDENTITY_QUAT, ORBIT_QUAT[oi], frontT)
+      }
+
+      // the Big Bang cinematic: five acts on a fixed clock. bangScale
+      // collapses the orrery into the singularity, then regrows it as the
+      // newly-accreted worlds take over from the particles.
+      let bangScale = 1
+      if (bangPhase === 'run') {
+        bangT += dt
+        const p = Math.min(bangT / BANG_D, 1)
+        if (Math.abs(-p - lastBangRep) > 0.008) {
+          lastBangRep = -p
+          cbs.current.onGalaxy(-p)
+        }
+        bangScale = Math.max(
+          0.0001,
+          Math.max(
+            1 - THREE.MathUtils.smoothstep(p, 0.005, 0.045),
+            THREE.MathUtils.smoothstep(p, 0.8, 0.97),
+          ),
+        )
+        // act weights: explosion reach, flatten-to-disk, accrete-to-body
+        const q = THREE.MathUtils.clamp((p - 0.06) / 0.42, 0, 1)
+        const ex = 1 - Math.pow(1 - q, 2.5)
+        const fl = THREE.MathUtils.smoothstep(p, 0.34, 0.62)
+        const ac = THREE.MathUtils.smoothstep(p, 0.6, 0.88)
+        const swirl = p * 1.2
+        const cw = Math.cos(swirl)
+        const sw = Math.sin(swirl)
+        const diskSpin = p * 2.2
+        for (let i = 0; i < BANG_N; i++) {
+          // act 2: swirling expansion from the singularity
+          const rx = bangDir[i * 3] * bangSpeed[i] * ex
+          const ry = bangDir[i * 3 + 1] * bangSpeed[i] * ex
+          const rz = bangDir[i * 3 + 2] * bangSpeed[i] * ex
+          let x = rx * cw - rz * sw
+          let y = ry
+          let z = rx * sw + rz * cw
+          // act 3: cooling into a thin spinning protoplanetary disk
+          const ang = bangPhi[i] + diskSpin
+          const dx = Math.cos(ang) * bangRing[i]
+          const dz = Math.sin(ang) * bangRing[i]
+          const dy = bangYJit[i] * (1 - ac)
+          x += (dx - x) * fl
+          y += (dy - y) * fl
+          z += (dz - z) * fl
+          // act 4: the rings accrete into the sun and eight worlds
+          const b = bangBody[i]
+          const base = b === 0 ? sunPos : planetGroups[b - 1].position
+          const r = bodyRad[b]
+          x += (base.x + bangOff[i * 3] * r - x) * ac
+          y += (base.y + bangOff[i * 3 + 1] * r - y) * ac
+          z += (base.z + bangOff[i * 3 + 2] * r - z) * ac
+          bangPosArr[i * 3] = x
+          bangPosArr[i * 3 + 1] = y
+          bangPosArr[i * 3 + 2] = z
+        }
+        bangGeo.attributes.position.needsUpdate = true
+        // white-hot at birth, cooling to each body's own colour
+        bangMat.uniforms.uMix.value = THREE.MathUtils.smoothstep(p, 0.3, 0.75)
+        bangMat.uniforms.uOpacity.value =
+          THREE.MathUtils.smoothstep(p, 0.045, 0.08) *
+          (1 - THREE.MathUtils.smoothstep(p, 0.86, 0.985)) *
+          0.85
+        // act 1: the blinding flash + expanding shock ring
+        const fo = Math.exp(-Math.pow(p - 0.055, 2) * 2600)
+        flashSprite.material.opacity = fo
+        flashSprite.scale.setScalar(3 + p * 30)
+        shockSprite.material.opacity =
+          THREE.MathUtils.smoothstep(p, 0.05, 0.09) *
+          (1 - THREE.MathUtils.smoothstep(p, 0.2, 0.62)) *
+          0.3
+        shockSprite.scale.setScalar(1 + THREE.MathUtils.smoothstep(p, 0.05, 0.6) * 85)
+        if (p >= 1) {
+          bangPhase = 'idle'
+          bangPoints.visible = false
+          bangMat.uniforms.uOpacity.value = 0
+          flashSprite.material.opacity = 0
+          shockSprite.material.opacity = 0
+          lastBangRep = 0
+          cbs.current.onGalaxy(0)
+        }
+      }
+      bangCharge *= Math.pow(0.3, dt)
+
+      // cosmic zoom: ease galaxyT (0..2) across three chapters — solar system
+      // → the Orion Arm → the whole Milky Way → the Local Group
+      galaxyT += (galaxyTarget - galaxyT) * Math.min(1, dt * (rm ? 1 : 3))
+      if (Math.abs(galaxyT - lastGalaxy) > 0.008) {
+        lastGalaxy = galaxyT
+        cbs.current.onGalaxy(galaxyT)
+      }
+      galaxy.mat.uniforms.uTime.value = rm ? 0 : t
+      const gOp = THREE.MathUtils.smoothstep(galaxyT, 0.08, 0.42)
+      // the close-up Orion pass stays dim and quiet — full radiance is saved
+      // for the pulled-back Milky Way vista
+      const orionDim = 0.45 + 0.55 * THREE.MathUtils.smoothstep(galaxyT, 0.5, 0.95)
+      galaxy.mat.uniforms.uOpacity.value = gOp * orionDim
+      for (const gm of glows.mats)
+        gm.opacity = (gm.userData.base as number) * gOp * orionDim
+      // no disk rotation: the Sun co-rotates with its arm, so the cyan Orion
+      // spur must stay put under the world-origin "You are here" marker
+      // the solar system shrinks away almost immediately — by the time the
+      // Orion Arm framing settles only the quiet gold marker points at it,
+      // rather than a bright attention-grabbing orrery
+      systemGroup.scale.setScalar(
+        (1 - THREE.MathUtils.smoothstep(galaxyT, 0.05, 0.25) * 0.9985) * bangScale,
+      )
+      // gentle at the Orion close-up (a soft ember, not a lamp), fuller for
+      // the wide Milky Way view where it must read from far away
+      markerSprite.material.opacity =
+        THREE.MathUtils.smoothstep(galaxyT, 0.1, 0.3) *
+        (0.4 + 0.5 * THREE.MathUtils.smoothstep(galaxyT, 0.45, 1)) *
+        (1 - THREE.MathUtils.smoothstep(galaxyT, 1.1, 1.7))
+      // small and discreet up close at the Orion stage (it only needs to
+      // point, not glow like a lamp); grows for the wide galaxy view
+      markerSprite.scale.setScalar(2.6 + THREE.MathUtils.smoothstep(galaxyT, 0.45, 1) * 3.4)
+      // the Local Group fades in only once we're well past the wide galaxy shot
+      const lgOpacity = THREE.MathUtils.smoothstep(galaxyT, 1.05, 1.75)
+      andromeda.mat.uniforms.uTime.value = rm ? 0 : t
+      andromeda.mat.uniforms.uOpacity.value = lgOpacity
+      triangulum.mat.uniforms.uTime.value = rm ? 0 : t
+      triangulum.mat.uniforms.uOpacity.value = lgOpacity
+      dwarfs.mat.uniforms.uTime.value = rm ? 0 : t
+      dwarfs.mat.uniforms.uOpacity.value = lgOpacity
+
+      // camera: cosmic zoom > cinematic procession > planet fly-to > free orbit
+      if (galaxyT > 0.02) {
+        if (controls.enabled) {
+          controls.enabled = false
+          camPos.copy(camera.position)
+        }
+        if (galaxyT <= 1) {
+          if (galaxyT < 0.45) {
+            const k = THREE.MathUtils.smoothstep(galaxyT, 0, 0.45)
+            desiredPos.copy(OVERVIEW).lerp(ORION_POS, k)
+            desiredLook.copy(OVERVIEW_LOOK).lerp(ORION_LOOK, k)
+          } else {
+            const k = THREE.MathUtils.smoothstep(galaxyT, 0.45, 1)
+            desiredPos.copy(ORION_POS).lerp(GALAXY_POS, k)
+            desiredLook.copy(ORION_LOOK).lerp(GALAXY_CENTER, k)
+          }
+        } else {
+          const k = THREE.MathUtils.smoothstep(galaxyT, 1, 2)
+          desiredPos.copy(GALAXY_POS).lerp(LG_POS, k)
+          desiredLook.copy(GALAXY_CENTER).lerp(LG_LOOK, k)
+        }
+        // slow cinematic float — the vista drifts gently (parallax against
+        // the distant stars) since the disk itself can't rotate without the
+        // Orion spur sliding out from under the "You are here" marker
+        const driftAmp = rm
+          ? 0
+          : THREE.MathUtils.smoothstep(galaxyT, 0.15, 0.5) * (1 + galaxyT * 1.5)
+        drift
+          .set(
+            Math.sin(t * 0.11) * 1.6,
+            Math.sin(t * 0.07 + 1.7) * 0.9,
+            Math.cos(t * 0.09) * 1.6,
+          )
+          .multiplyScalar(driftAmp)
+        desiredPos.add(drift)
+        camPos.lerp(desiredPos, 1 - Math.pow(0.02, dt))
+        camLook.lerp(desiredLook, 1 - Math.pow(0.02, dt))
+        camera.position.copy(camPos)
+        camera.lookAt(camLook)
+      } else if (frontMode || frontT > 0.01) {
+        if (controls.enabled) {
+          controls.enabled = false
+          camPos.copy(camera.position)
+          camLook.copy(OVERVIEW_LOOK)
+        }
+        if (frontMode) {
+          // the whole system travels through space carrying its orbiting
+          // planets, and the cursor steers the heading (a centre dead-zone
+          // keeps it flying straight). The camera is locked to the sun so
+          // the fleet never leaves the frame — the sense of speed comes
+          // from the dust streaks, streaming stars and helical trails.
+          if (!rm) {
+            // cursor steers the heading — but not while the user is dragging
+            // to orbit the view
+            if (!drag.down) {
+              const cur = controlsRef.current.cursor
+              const nx = cur.x > -9000 ? THREE.MathUtils.clamp((cur.x / w - 0.5) * 2, -1, 1) : 0
+              const ny = cur.y > -9000 ? THREE.MathUtils.clamp((cur.y / h - 0.5) * 2, -1, 1) : 0
+              const yaw = Math.abs(nx) > 0.18 ? -(nx - Math.sign(nx) * 0.18) * 0.55 : 0
+              const pitch = Math.abs(ny) > 0.22 ? (ny - Math.sign(ny) * 0.22) * 0.3 : 0
+              processionDir.applyAxisAngle(WORLD_UP, yaw * dt)
+              steerAxis.crossVectors(WORLD_UP, processionDir).normalize()
+              processionDir.applyAxisAngle(steerAxis, pitch * dt)
+              processionDir.y = THREE.MathUtils.clamp(processionDir.y, -0.4, 0.4)
+              processionDir.normalize()
+            }
+            systemGroup.position.addScaledVector(processionDir, PROCESSION_SPEED * frontT * dt)
+          }
+          // drag-adjustable viewpoint: the follow offset swings around the sun
+          viewOff.copy(FRONT_POS).applyAxisAngle(WORLD_UP, viewYaw)
+          orbitAxis.crossVectors(WORLD_UP, viewOff).normalize()
+          viewOff.applyAxisAngle(orbitAxis, -viewPitch)
+          lookOff.copy(FRONT_LOOK).applyAxisAngle(WORLD_UP, viewYaw)
+          desiredPos.copy(systemGroup.position).add(viewOff)
+          desiredLook.copy(systemGroup.position).add(lookOff)
+        } else {
+          // returning: glide the system home and the camera back to overview
+          systemGroup.position.multiplyScalar(Math.max(0, 1 - dt * 2))
+          processionDir.set(1, 0, 0)
+          viewYaw *= Math.pow(0.1, dt)
+          viewPitch *= Math.pow(0.1, dt)
+          desiredPos.copy(OVERVIEW)
+          desiredLook.copy(OVERVIEW_LOOK)
+        }
+        camPos.lerp(desiredPos, 1 - Math.pow(0.02, dt))
+        camLook.lerp(desiredLook, 1 - Math.pow(0.02, dt))
+        camera.position.copy(camPos)
+        camera.lookAt(camLook)
+        if (!frontMode && frontT <= 0.01 && camPos.distanceTo(OVERVIEW) < 0.6) {
+          systemGroup.position.set(0, 0, 0)
+          camera.position.copy(OVERVIEW)
+          controls.target.copy(OVERVIEW_LOOK)
+          controls.enabled = true
+          controls.update()
+        }
+      } else if (selected != null) {
         if (controls.enabled) {
           controls.enabled = false
           camPos.copy(camera.position)
@@ -888,6 +1522,63 @@ export default function Scene3D({
         controls.update()
       }
 
+      // helical trails: record each planet's world path during the procession
+      if (frontT > 0.5 && !rm) {
+        if (!trailsPrimed) {
+          for (let i = 0; i < trails.length; i++) {
+            planetGroups[i].getWorldPosition(tmp)
+            const p = trails[i].pos
+            for (let k = 0; k < TRAIL_LEN; k++) {
+              p[k * 3] = tmp.x
+              p[k * 3 + 1] = tmp.y
+              p[k * 3 + 2] = tmp.z
+            }
+            trails[i].geo.attributes.position.needsUpdate = true
+          }
+          trailsPrimed = true
+        }
+        for (let i = 0; i < trails.length; i++) {
+          const p = trails[i].pos
+          p.copyWithin(0, 3) // drop the oldest point
+          planetGroups[i].getWorldPosition(tmp)
+          p[(TRAIL_LEN - 1) * 3] = tmp.x
+          p[(TRAIL_LEN - 1) * 3 + 1] = tmp.y
+          p[(TRAIL_LEN - 1) * 3 + 2] = tmp.z
+          trails[i].geo.attributes.position.needsUpdate = true
+          trails[i].mat.opacity = Math.min(1, (frontT - 0.5) * 2) * 0.85
+        }
+      } else {
+        trailsPrimed = false
+        for (let i = 0; i < trails.length; i++) {
+          if (trails[i].mat.opacity > 0.001) {
+            trails[i].mat.opacity *= Math.pow(0.02, dt)
+          }
+        }
+      }
+
+      // motion dust: world-fixed motes wrap in a box around the travelling
+      // sun so they keep streaming past the locked camera whatever the
+      // heading — their relative flow is what reads as our motion
+      if (frontT > 0.02) {
+        dustMat.opacity = frontT * 0.6
+        const dp = dustGeo.attributes.position.array as Float32Array
+        const sp = systemGroup.position
+        for (let i = 0; i < DUST_N; i++) {
+          const x = dp[i * 3]
+          const y = dp[i * 3 + 1]
+          const z = dp[i * 3 + 2]
+          if (x < sp.x - DUST_BEHIND) dp[i * 3] = x + DUST_SPAN
+          else if (x > sp.x + DUST_AHEAD) dp[i * 3] = x - DUST_SPAN
+          if (y < sp.y - 14) dp[i * 3 + 1] = y + 28
+          else if (y > sp.y + 14) dp[i * 3 + 1] = y - 28
+          if (z < sp.z - 22) dp[i * 3 + 2] = z + 44
+          else if (z > sp.z + 22) dp[i * 3 + 2] = z - 44
+        }
+        dustGeo.attributes.position.needsUpdate = true
+      } else if (dustMat.opacity > 0) {
+        dustMat.opacity = 0
+      }
+
       // position HTML labels
       const labels = labelRefs.current
       planetGroups.forEach((g, i) => {
@@ -903,10 +1594,28 @@ export default function Scene3D({
         const show =
           !behind &&
           selected == null &&
+          frontT < 0.2 &&
+          galaxyT < 0.2 &&
+          bangPhase === 'idle' &&
           (hovered === i || ready)
         const strong = hovered === i
         el2.style.opacity = show ? (strong ? '1' : '0.55') : '0'
       })
+
+      // "You are here" marker label at the world origin (the solar system)
+      if (markerRef.current) {
+        proj.set(0, 0, 0).project(camera)
+        const mx = (proj.x * 0.5 + 0.5) * w
+        const my = (-proj.y * 0.5 + 0.5) * h
+        markerRef.current.style.transform = `translate(-50%, -150%) translate(${mx}px, ${my}px)`
+        markerRef.current.style.opacity =
+          proj.z > 1
+            ? '0'
+            : String(
+                THREE.MathUtils.smoothstep(galaxyT, 0.12, 0.3) *
+                  (1 - THREE.MathUtils.smoothstep(galaxyT, 1.1, 1.7)),
+              )
+      }
 
       if (composer) composer.render()
       else renderer.render(scene, camera)
@@ -920,6 +1629,7 @@ export default function Scene3D({
       el.removeEventListener('pointermove', onPointerMove)
       el.removeEventListener('pointerup', onPointerUp)
       el.removeEventListener('pointercancel', onPointerUp)
+      el.removeEventListener('wheel', onWheel)
       cancelAnimationFrame(raf)
       window.clearTimeout(readyTimer)
       controls.dispose()
@@ -928,10 +1638,28 @@ export default function Scene3D({
       planetMats.forEach((m) => m.dispose())
       starGeo.dispose()
       starMat.dispose()
+      galaxy.points.geometry.dispose()
+      galaxy.mat.dispose()
+      glows.mats.forEach((m) => {
+        m.map?.dispose()
+        m.dispose()
+      })
+      andromeda.points.geometry.dispose()
+      andromeda.mat.dispose()
+      triangulum.points.geometry.dispose()
+      triangulum.mat.dispose()
+      dwarfs.points.geometry.dispose()
+      dwarfs.mat.dispose()
+      bangGeo.dispose()
+      bangMat.dispose()
+      flashSprite.material.map?.dispose()
+      flashSprite.material.dispose()
+      shockSprite.material.map?.dispose()
+      shockSprite.material.dispose()
       if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement)
       // deliberately no loseContext(): StrictMode remounts on the same node
     }
-  }, [controlsRef, labelRefs])
+  }, [controlsRef, labelRefs, markerRef])
 
   return <div ref={mountRef} className="absolute inset-0" />
 }

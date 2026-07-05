@@ -2,6 +2,7 @@ import { BrowserRouter, Routes, Route } from 'react-router-dom'
 import Universe from './Universe'
 import Bloom from './Bloom'
 import Nexova404 from './Nexova404'
+import PlanetPage from './PlanetPage'
 
 export default function App() {
   return (
@@ -19,6 +20,7 @@ export default function App() {
           }
         />
         <Route path="/bloom" element={<Bloom />} />
+        <Route path="/world/:name" element={<PlanetPage />} />
         <Route path="*" element={<Nexova404 />} />
       </Routes>
     </BrowserRouter>

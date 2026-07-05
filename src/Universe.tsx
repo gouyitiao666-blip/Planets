@@ -1,191 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  MapContainer,
-  TileLayer,
-  CircleMarker,
-  Popup,
-  useMapEvents,
-} from 'react-leaflet'
-import type { LatLng } from 'leaflet'
-import 'leaflet/dist/leaflet.css'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { PLANETS, ROMAN } from './Planets'
 import Scene3D, { type SceneControls } from './Scene3D'
 import Cursor from './Cursor'
+import DropTransition from './DropTransition'
 
-/* ------------------------------ Leaflet map ------------------------------ */
-
-function MapClicks({ initial }: { initial: { lat: number; lng: number } | null }) {
-  const [pos, setPos] = useState<LatLng | { lat: number; lng: number } | null>(
-    initial,
-  )
-  useMapEvents({
-    click(e) {
-      setPos(e.latlng)
-    },
-  })
-  if (!pos) return null
-  return (
-    <CircleMarker
-      center={pos}
-      radius={8}
-      pathOptions={{ color: '#c9a24b', fillColor: '#c9a24b', fillOpacity: 0.5 }}
-    >
-      <Popup>
-        {pos.lat.toFixed(3)}°, {pos.lng.toFixed(3)}°
-      </Popup>
-    </CircleMarker>
-  )
-}
-
-function MapOverlay({
-  target,
-  onClose,
-}: {
-  target: { lat: number; lng: number } | null
-  onClose: () => void
-}) {
-  return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center p-4 sm:p-8">
-      <div
-        className="absolute inset-0 bg-black/85 backdrop-blur-sm"
-        onClick={onClose}
-      />
-      <div
-        className="relative w-[min(94vw,980px)] h-[min(74vh,620px)] rounded-3xl overflow-hidden ring-1 ring-white/20 shadow-2xl"
-        style={{ animation: 'mapIn 0.5s cubic-bezier(0.16,1,0.3,1)' }}
-      >
-        <MapContainer
-          center={target ? [target.lat, target.lng] : [20, 10]}
-          zoom={target ? 5 : 2}
-          minZoom={2}
-          scrollWheelZoom
-          zoomControl={false}
-          worldCopyJump
-          className="w-full h-full"
-        >
-          <TileLayer
-            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-          />
-          <MapClicks initial={target} />
-        </MapContainer>
-        <div className="absolute top-0 left-0 right-0 z-[1000] flex items-center justify-between px-4 py-3 bg-black/50 backdrop-blur-md">
-          <span className="font-luxe italic text-white text-lg">
-            Earth — live map
-          </span>
-          <button
-            onClick={onClose}
-            aria-label="Close map"
-            className="text-white/70 hover:text-white transition-colors text-xl leading-none"
-          >
-            ×
-          </button>
-        </div>
-        <p className="absolute bottom-2 left-1/2 -translate-x-1/2 z-[1000] text-[11px] text-white/70 bg-black/40 backdrop-blur px-3 py-1 rounded-full pointer-events-none">
-          Press anywhere on the map to drop a pin
-        </p>
-      </div>
-    </div>
-  )
-}
-
-/* ------------------------------ detail panel ----------------------------- */
-
-function DetailPanel({
-  index,
-  onClose,
-  onOpenMap,
-}: {
-  index: number
-  onClose: () => void
-  onOpenMap: () => void
-}) {
-  const p = PLANETS[index]
-  return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[90] flex justify-center px-5 pb-10 sm:pb-14">
-      {/* ghosted name behind */}
-      <span
-        className="pointer-events-none fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 font-luxe italic text-white/[0.05] leading-none select-none"
-        style={{ fontSize: '22vw' }}
-        aria-hidden="true"
-      >
-        {p.name}
-      </span>
-
-      <div className="liquid-glass-strong pointer-events-auto w-[min(92vw,440px)] rounded-3xl p-6 sm:p-7">
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <div
-              className="lux-panel-item gold text-[11px] tracking-[0.35em] uppercase"
-              style={{ animationDelay: '0.05s' }}
-            >
-              {ROMAN[index]} · {p.epithet}
-            </div>
-            <h2
-              className="lux-panel-item font-luxe italic text-4xl sm:text-5xl text-white mt-1"
-              style={{ animationDelay: '0.1s' }}
-            >
-              {p.name}
-            </h2>
-          </div>
-          <button
-            onClick={onClose}
-            aria-label="Close"
-            className="text-white/60 hover:text-white transition-colors text-2xl leading-none -mt-1"
-          >
-            ×
-          </button>
-        </div>
-
-        <div
-          className="hairline lux-panel-item mt-4"
-          style={{ animationDelay: '0.16s' }}
-        />
-
-        <p
-          className="lux-panel-item text-sm text-white/75 leading-relaxed mt-4"
-          style={{ animationDelay: '0.22s' }}
-        >
-          {p.blurb}
-        </p>
-
-        <div
-          className="lux-panel-item mt-5 grid grid-cols-3 gap-3"
-          style={{ animationDelay: '0.28s' }}
-        >
-          {p.stats.map(([label, value]) => (
-            <div key={label} className="liquid-glass rounded-2xl px-3 py-3 text-center">
-              <div className="text-white text-sm font-medium tabular-nums">
-                {value}
-              </div>
-              <div className="text-white/45 text-[10px] tracking-[0.15em] uppercase mt-1">
-                {label}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {p.type === 2 && (
-          <>
-            <p
-              className="lux-panel-item text-xs text-white/55 mt-5"
-              style={{ animationDelay: '0.34s' }}
-            >
-              Drag the globe to spin it, or tap a place to fly straight there.
-            </p>
-            <button
-              onClick={onOpenMap}
-              className="lux-panel-item mt-3 w-full bg-white/12 hover:bg-white/20 text-white text-sm font-medium px-5 py-2.5 rounded-full transition-colors"
-              style={{ animationDelay: '0.4s' }}
-            >
-              Open the live map →
-            </button>
-          </>
-        )}
-      </div>
-    </div>
-  )
-}
 
 /* -------------------------------- universe ------------------------------- */
 
@@ -201,12 +20,15 @@ export default function Universe() {
   })
   const labelRefs = useRef<(HTMLDivElement | null)[]>([])
 
+  const navigate = useNavigate()
+  const markerRef = useRef<HTMLDivElement | null>(null)
   const [hovered, setHovered] = useState<number | null>(null)
-  const [selected, setSelected] = useState<number | null>(null)
-  const [mapOpen, setMapOpen] = useState(false)
-  const [mapTarget, setMapTarget] = useState<{ lat: number; lng: number } | null>(
-    null,
-  )
+  const [frontMode, setFrontMode] = useState(false)
+  const [galaxyProgress, setGalaxyProgress] = useState(0)
+  // a clicked planet queued for the drop-and-bounce → planet-page transition
+  const [drop, setDrop] = useState<
+    { index: number; x: number; y: number; r: number } | null
+  >(null)
 
   // smoothed cursor written straight into the shared ref (no re-render)
   useEffect(() => {
@@ -235,16 +57,6 @@ export default function Universe() {
       window.removeEventListener('mousemove', onMove)
       cancelAnimationFrame(raf)
     }
-  }, [])
-
-  useEffect(() => {
-    controlsRef.current.selected = selected
-  }, [selected])
-
-  const closeDetail = useCallback(() => setSelected(null), [])
-  const onEarthPick = useCallback((p: { lat: number; lng: number }) => {
-    setMapTarget(p)
-    setMapOpen(true)
   }, [])
 
   return (
@@ -276,10 +88,13 @@ export default function Universe() {
         <Scene3D
           controlsRef={controlsRef}
           labelRefs={labelRefs}
+          markerRef={markerRef}
           onHoverChange={setHovered}
-          onSelect={setSelected}
-          onEarthPick={onEarthPick}
+          onSelect={(i, screen) => setDrop({ index: i, ...screen })}
+          onEarthPick={() => {}}
           onReady={() => {}}
+          onSunToggle={setFrontMode}
+          onGalaxy={setGalaxyProgress}
         />
       </div>
 
@@ -302,10 +117,106 @@ export default function Universe() {
         ))}
       </div>
 
+      {/* "You are here" marker label — positioned every frame by the scene */}
+      <div
+        ref={markerRef}
+        className="absolute top-0 left-0 z-30 pointer-events-none text-center transition-opacity duration-200"
+        style={{ opacity: 0 }}
+      >
+        <div className="gold text-[9px] tracking-[0.3em] uppercase">
+          You are here
+        </div>
+        <div className="font-luxe italic text-sm text-white/85 whitespace-nowrap">
+          The Solar System
+        </div>
+      </div>
+
+      {/* Big Bang captions — the genesis plays when scrolling up at the atlas */}
+      <div
+        className="absolute top-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none text-center transition-opacity duration-700"
+        style={{
+          opacity: galaxyProgress < -0.02 && galaxyProgress > -0.42 ? 1 : 0,
+          textShadow: '0 1px 14px rgba(0,0,0,0.9)',
+        }}
+      >
+        <div className="gold text-[11px] tracking-[0.42em] uppercase">
+          The Big Bang
+        </div>
+        <div className="text-white/50 text-[10px] tracking-[0.25em] mt-1">
+          From a single point, everything — 13.8 billion years ago
+        </div>
+      </div>
+      <div
+        className="absolute top-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none text-center transition-opacity duration-700"
+        style={{
+          opacity: galaxyProgress <= -0.42 ? 1 : 0,
+          textShadow: '0 1px 14px rgba(0,0,0,0.9)',
+        }}
+      >
+        <div className="gold text-[11px] tracking-[0.42em] uppercase">
+          The Protoplanetary Disk
+        </div>
+        <div className="text-white/50 text-[10px] tracking-[0.25em] mt-1">
+          A spinning disk of dust accretes into the Sun &amp; eight worlds
+        </div>
+      </div>
+
+      {/* cosmic-zoom captions — three chapters as you scroll further out */}
+      <div
+        className="absolute top-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none text-center transition-opacity duration-700"
+        style={{
+          opacity: galaxyProgress > 0.28 && galaxyProgress < 0.85 ? 1 : 0,
+          textShadow: '0 1px 14px rgba(0,0,0,0.9)',
+        }}
+      >
+        <div className="gold text-[11px] tracking-[0.42em] uppercase">
+          The Orion Arm
+        </div>
+        <div className="text-white/50 text-[10px] tracking-[0.25em] mt-1">
+          A minor spur of the galaxy — home to our Sun
+        </div>
+      </div>
+      <div
+        className="absolute top-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none text-center transition-opacity duration-700"
+        style={{
+          opacity: galaxyProgress > 0.7 && galaxyProgress < 1.35 ? 1 : 0,
+          textShadow: '0 1px 14px rgba(0,0,0,0.9)',
+        }}
+      >
+        <div className="gold text-[11px] tracking-[0.42em] uppercase">
+          The Milky Way
+        </div>
+        <div className="text-white/50 text-[10px] tracking-[0.25em] mt-1">
+          A barred spiral · ~100,000 light-years across
+        </div>
+      </div>
+      <div
+        className="absolute top-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none text-center transition-opacity duration-700"
+        style={{
+          opacity: galaxyProgress > 1.2 ? 1 : 0,
+          textShadow: '0 1px 14px rgba(0,0,0,0.9)',
+        }}
+      >
+        <div className="gold text-[11px] tracking-[0.42em] uppercase">
+          The Local Group
+        </div>
+        <div className="text-white/50 text-[10px] tracking-[0.25em] mt-1">
+          Our galaxy, Andromeda &amp; Triangulum — ~2.5M light-years apart
+        </div>
+      </div>
+
+      {/* scroll-back hint while zoomed out */}
+      <div
+        className="absolute bottom-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none text-white/45 text-[10px] tracking-[0.3em] uppercase transition-opacity duration-500"
+        style={{ opacity: galaxyProgress > 0.3 ? 1 : 0 }}
+      >
+        Scroll up to return
+      </div>
+
       {/* editorial masthead — tucked top-left so it never blocks the orrery */}
       <div
         className={`absolute top-7 left-7 md:top-10 md:left-12 z-30 max-w-[min(78vw,340px)] pointer-events-none transition-opacity duration-500 ${
-          selected != null ? 'opacity-0' : 'opacity-100'
+          drop != null || frontMode || Math.abs(galaxyProgress) > 0.25 ? 'opacity-0' : 'opacity-100'
         }`}
       >
         <div
@@ -336,15 +247,29 @@ export default function Universe() {
           className="lux-anim lux-fade mt-4 max-w-[260px] text-[11px] sm:text-xs text-white/50 leading-relaxed tracking-wide"
           style={{ animationDelay: '0.85s' }}
         >
-          Drag to orbit the view · scroll to draw near · choose a world to
-          begin.
+          Drag to orbit · click a world to visit · scroll down to leave the
+          system · scroll up for the beginning.
         </p>
+      </div>
+
+      {/* cinematic-view hint */}
+      <div
+        className={`absolute bottom-8 left-1/2 -translate-x-1/2 z-30 pointer-events-none text-center transition-opacity duration-500 ${
+          frontMode ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
+        <div className="gold text-[10px] tracking-[0.35em] uppercase">
+          Solar Procession
+        </div>
+        <div className="text-white/55 text-xs tracking-wide mt-1">
+          Steer with your cursor · click the sun to return
+        </div>
       </div>
 
       {/* corner metadata */}
       <div
         className={`absolute inset-0 z-30 pointer-events-none transition-opacity duration-700 ${
-          selected != null ? 'opacity-0' : 'opacity-100'
+          drop != null || frontMode || Math.abs(galaxyProgress) > 0.25 ? 'opacity-0' : 'opacity-100'
         }`}
       >
         <div
@@ -368,21 +293,17 @@ export default function Universe() {
         </div>
       </div>
 
-      {/* detail panel */}
-      {selected != null && (
-        <DetailPanel
-          index={selected}
-          onClose={closeDetail}
-          onOpenMap={() => {
-            setMapTarget(null)
-            setMapOpen(true)
-          }}
+      {/* drop-and-bounce → planet page */}
+      {drop && (
+        <DropTransition
+          index={drop.index}
+          startX={drop.x}
+          startY={drop.y}
+          startR={drop.r}
+          onDone={() =>
+            navigate('/world/' + PLANETS[drop.index].name.toLowerCase())
+          }
         />
-      )}
-
-      {/* Earth live map */}
-      {mapOpen && (
-        <MapOverlay target={mapTarget} onClose={() => setMapOpen(false)} />
       )}
 
       {/* overlays */}
