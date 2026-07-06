@@ -183,6 +183,9 @@ export interface SceneControls {
   cursor: { x: number; y: number }
   selected: number | null
   reduceMotion: boolean
+  // true while the immersive PlanetScene overlay is open: the atlas loop
+  // idles (no per-frame work, no GPU) but keeps its RAF alive for resume
+  paused: boolean
 }
 
 export interface PlanetScreen {
@@ -191,20 +194,13 @@ export interface PlanetScreen {
   r: number
 }
 
-export interface Scene3DHandle {
-  onHoverChange: (i: number | null) => void
-  onSelect: (i: number, screen: PlanetScreen) => void
-  onEarthPick: (p: { lat: number; lng: number }) => void
-  onReady: () => void
-}
-
 export default function Scene3D({
   controlsRef,
   labelRefs,
   markerRef,
   onHoverChange,
-  onSelect,
-  onEarthPick,
+  onFocusChange,
+  onEnterScene,
   onReady,
   onSunToggle,
   onGalaxy,
@@ -213,16 +209,16 @@ export default function Scene3D({
   labelRefs: React.MutableRefObject<(HTMLDivElement | null)[]>
   markerRef: React.MutableRefObject<HTMLDivElement | null>
   onHoverChange: (i: number | null) => void
-  onSelect: (i: number, screen: PlanetScreen) => void
-  onEarthPick: (p: { lat: number; lng: number }) => void
+  onFocusChange: (i: number | null) => void
+  onEnterScene: (i: number, screen: PlanetScreen) => void
   onReady: () => void
   onSunToggle: (active: boolean) => void
   onGalaxy: (progress: number) => void
 }) {
   const mountRef = useRef<HTMLDivElement>(null)
   // keep latest callbacks without re-running the effect
-  const cbs = useRef({ onHoverChange, onSelect, onEarthPick, onReady, onSunToggle, onGalaxy })
-  cbs.current = { onHoverChange, onSelect, onEarthPick, onReady, onSunToggle, onGalaxy }
+  const cbs = useRef({ onHoverChange, onFocusChange, onEnterScene, onReady, onSunToggle, onGalaxy })
+  cbs.current = { onHoverChange, onFocusChange, onEnterScene, onReady, onSunToggle, onGalaxy }
 
   useEffect(() => {
     const mount = mountRef.current
@@ -904,6 +900,11 @@ export default function Scene3D({
     controls.enablePan = false
     controls.enableZoom = false // wheel drives the cosmic zoom instead
     controls.rotateSpeed = 0.5
+    // on touch devices a one-finger drag mirrors the desktop scroll-wheel
+    // (vertical swipe → cosmic zoom, see onTouchMove below) instead of
+    // orbiting the view; two fingers still orbit
+    controls.touches.ONE = undefined as unknown as THREE.TOUCH
+    controls.touches.TWO = THREE.TOUCH.ROTATE
     controls.minDistance = 8
     controls.maxDistance = 60
     controls.minPolarAngle = 0.18
@@ -948,14 +949,13 @@ export default function Scene3D({
       .addScaledVector(LG_PERP, 2700)
       .add(new THREE.Vector3(0, 780, 0))
     const LG_LOOK = LG_MID.clone()
-    const onWheel = (e: WheelEvent) => {
-      // overview only — never fight the procession or a planet drop
-      if (frontMode) return
-      e.preventDefault()
+    // shared by the desktop wheel and the mobile one-finger swipe below —
+    // both feed the same deltaY-shaped signal into the cosmic zoom / genesis charge
+    const applyScrollDelta = (deltaY: number) => {
       if (bangPhase === 'run') return // the genesis plays out uninterrupted
-      if (e.deltaY < 0 && galaxyTarget <= 0.001 && galaxyT < 0.02) {
+      if (deltaY < 0 && galaxyTarget <= 0.001 && galaxyT < 0.02) {
         // scrolling up at the overview charges a rewind to the beginning
-        bangCharge += -e.deltaY
+        bangCharge += -deltaY
         if (bangCharge > 130 && !reduce()) {
           bangCharge = 0
           bangPhase = 'run'
@@ -964,9 +964,45 @@ export default function Scene3D({
         }
         return
       }
-      galaxyTarget = Math.max(0, Math.min(2, galaxyTarget + e.deltaY * 0.0008))
+      galaxyTarget = Math.max(0, Math.min(2, galaxyTarget + deltaY * 0.0008))
+    }
+    const onWheel = (e: WheelEvent) => {
+      // overview only — never fight the procession or a focused planet
+      if (controlsRef.current.selected != null) return
+      if (frontMode) return
+      e.preventDefault()
+      applyScrollDelta(e.deltaY)
     }
     renderer.domElement.addEventListener('wheel', onWheel, { passive: false })
+
+    // mobile: a one-finger vertical swipe drives the same cosmic zoom as a
+    // desktop scroll wheel (swipe up the screen ≈ scroll down the page)
+    const touchScroll = { active: false, lastY: 0 }
+    const scrollGestureBlocked = () => controlsRef.current.selected != null || frontMode
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || scrollGestureBlocked()) return
+      touchScroll.active = true
+      touchScroll.lastY = e.touches[0].clientY
+    }
+    const onTouchMove = (e: TouchEvent) => {
+      if (!touchScroll.active || e.touches.length !== 1) return
+      if (scrollGestureBlocked()) {
+        touchScroll.active = false
+        return
+      }
+      e.preventDefault()
+      const y = e.touches[0].clientY
+      const dy = touchScroll.lastY - y // finger moving up ≈ wheel scrolling down
+      touchScroll.lastY = y
+      applyScrollDelta(dy * 2.4)
+    }
+    const onTouchEnd = () => {
+      touchScroll.active = false
+    }
+    renderer.domElement.addEventListener('touchstart', onTouchStart, { passive: true })
+    renderer.domElement.addEventListener('touchmove', onTouchMove, { passive: false })
+    renderer.domElement.addEventListener('touchend', onTouchEnd, { passive: true })
+    renderer.domElement.addEventListener('touchcancel', onTouchEnd, { passive: true })
 
     /* ----------------------------- interaction ----------------------------- */
     const raycaster = new THREE.Raycaster()
@@ -1043,25 +1079,18 @@ export default function Scene3D({
           return
         }
         if (frontMode) return // ignore planet clicks in the cinematic view
+        // one click, one gesture: the world drops from where it sits,
+        // bounces, and lands in its immersive scene (with its dossier text)
         const hit = pickPlanet()
-        if (sel != null && PLANETS[sel].type === 2 && hit === sel) {
-          // Earth in focus: pick lat/lng from the sphere UV
-          raycaster.setFromCamera(ndc, camera)
-          const inter = raycaster.intersectObject(planetMeshes[sel], false)[0]
-          if (inter && inter.uv) {
-            const lng = inter.uv.x * 360 - 180
-            const lat = inter.uv.y * 180 - 90
-            cbs.current.onEarthPick({ lat, lng })
-          }
-        } else if (sel == null && hit != null) {
-          // report the clicked planet's on-screen position + radius so the drop
+        if (hit != null) {
+          // report the planet's on-screen position + radius so the drop
           // transition can start exactly where it sits
           const rect = renderer.domElement.getBoundingClientRect()
           const g = planetGroups[hit]
           const wp = g.getWorldPosition(new THREE.Vector3())
-          const proj = wp.clone().project(camera)
-          const sx = rect.left + (proj.x * 0.5 + 0.5) * rect.width
-          const sy = rect.top + (-proj.y * 0.5 + 0.5) * rect.height
+          const pj = wp.clone().project(camera)
+          const sx = rect.left + (pj.x * 0.5 + 0.5) * rect.width
+          const sy = rect.top + (-pj.y * 0.5 + 0.5) * rect.height
           // world-radius → screen px via an offset point one radius up
           const edge = wp
             .clone()
@@ -1069,10 +1098,19 @@ export default function Scene3D({
             .project(camera)
           const ey = rect.top + (-edge.y * 0.5 + 0.5) * rect.height
           const sr = Math.max(18, Math.abs(sy - ey))
-          cbs.current.onSelect(hit, { x: sx, y: sy, r: sr })
+          cbs.current.onEnterScene(hit, { x: sx, y: sy, r: sr })
         }
       }
     }
+    const onKey = (e: KeyboardEvent) => {
+      // Esc backs out of focus — but the PlanetScene owns Esc while open
+      if (e.key !== 'Escape' || controlsRef.current.paused) return
+      if (controlsRef.current.selected != null) {
+        controlsRef.current.selected = null
+        cbs.current.onFocusChange(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
     const el = renderer.domElement
     el.addEventListener('pointerdown', onPointerDown)
     el.addEventListener('pointermove', onPointerMove)
@@ -1102,6 +1140,7 @@ export default function Scene3D({
     const proj = new THREE.Vector3()
     const smoothCursor = new THREE.Vector2(-9999, -9999)
     let frontT = 0 // 0 orrery … 1 cinematic front view
+    let focusT = 0 // 0 overview … 1 focused close-up (fades the orbit rings)
 
     let ready = false
     // labels appear at rest after a real-time beat (robust to clock stalls)
@@ -1113,6 +1152,12 @@ export default function Scene3D({
     let raf = 0
 
     const render = () => {
+      // idle while the immersive PlanetScene covers the atlas — keep the RAF
+      // alive so resume is instant, but do zero scene/GPU work
+      if (controlsRef.current.paused) {
+        raf = requestAnimationFrame(render)
+        return
+      }
       const dt = Math.min(clock.getDelta(), 0.05)
       const t = clock.elapsedTime
       const rm = reduce()
@@ -1145,8 +1190,9 @@ export default function Scene3D({
         g.position.copy(tmpOrbit)
         // sunlight direction (from the central sun to this world)
         m.uniforms.uLightDir.value.copy(g.position).multiplyScalar(-1).normalize()
-        // hover zoom: gently scale the whole world (mesh + rings) up
-        const hz = hovered === i ? 1.28 : 1.0
+        // hover zoom: gently scale the whole world (mesh + rings) up — but
+        // not while focused on it (no pulsing under the cursor up close)
+        const hz = hovered === i && !sel ? 1.28 : 1.0
         const cs = g.scale.x
         g.scale.setScalar(cs + (hz - cs) * Math.min(1, dt * 9))
         // self-rotation (unless the focused planet is being dragged)
@@ -1266,10 +1312,13 @@ export default function Scene3D({
       // is steeply inclined to the travel direction → planets spiral behind the
       // sun in pronounced corkscrew helices (the DjSadhu helical-model look)
       systemGroup.rotation.z = frontT * 0.7
-      // orbits shift gold → glowing blue and brighten in the front view
+      // orbits shift gold → glowing blue and brighten in the front view;
+      // they fade away entirely in the focused close-up so no stray curves
+      // slice through the planet portrait
+      focusT += ((selected != null ? 1 : 0) - focusT) * Math.min(1, dt * 5)
       for (let oi = 0; oi < orbitMats.length; oi++) {
         orbitMats[oi].color.copy(ORBIT_GOLD).lerp(ORBIT_BLUE, frontT)
-        orbitMats[oi].opacity = 0.14 + frontT * 0.45
+        orbitMats[oi].opacity = (0.14 + frontT * 0.45) * (1 - focusT)
         orbitLines[oi].quaternion.slerpQuaternions(IDENTITY_QUAT, ORBIT_QUAT[oi], frontT)
       }
 
@@ -1499,14 +1548,20 @@ export default function Scene3D({
         const g = planetGroups[selected]
         const r = PLANETS[selected].radius
         const dir = tmp.copy(g.position).normalize() // outward from the sun
+        // swing past the planet's side (outward + perpendicular) so the sun
+        // and its ember cloud stay out of frame — the world floats against
+        // dark space with a clean lit crescent
         desiredPos.set(
-          g.position.x + dir.x * (r * 3.2 + 1.6),
-          g.position.y + r * 1.5 + 1.2,
-          g.position.z + dir.z * (r * 3.2 + 1.6),
+          g.position.x + dir.x * (r * 2.9 + 1.4) - dir.z * (r * 2.3 + 1.1),
+          g.position.y + r * 1.0 + 0.55,
+          g.position.z + dir.z * (r * 2.9 + 1.4) + dir.x * (r * 2.3 + 1.1),
         )
         camPos.lerp(desiredPos, 1 - Math.pow(0.004, dt))
         camera.position.copy(camPos)
-        camera.lookAt(g.position)
+        // aim a touch beyond the planet, away from the sun, so the sun and
+        // its ember cloud slip out of frame
+        desiredLook.copy(g.position).addScaledVector(dir, r * 1.3 + 0.7)
+        camera.lookAt(desiredLook)
       } else if (!controls.enabled) {
         // gliding back to the overview before handing control back
         camPos.lerp(OVERVIEW, 1 - Math.pow(0.03, dt))
@@ -1625,11 +1680,16 @@ export default function Scene3D({
 
     return () => {
       window.removeEventListener('resize', resize)
+      window.removeEventListener('keydown', onKey)
       el.removeEventListener('pointerdown', onPointerDown)
       el.removeEventListener('pointermove', onPointerMove)
       el.removeEventListener('pointerup', onPointerUp)
       el.removeEventListener('pointercancel', onPointerUp)
       el.removeEventListener('wheel', onWheel)
+      el.removeEventListener('touchstart', onTouchStart)
+      el.removeEventListener('touchmove', onTouchMove)
+      el.removeEventListener('touchend', onTouchEnd)
+      el.removeEventListener('touchcancel', onTouchEnd)
       cancelAnimationFrame(raf)
       window.clearTimeout(readyTimer)
       controls.dispose()

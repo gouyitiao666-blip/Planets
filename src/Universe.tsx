@@ -4,6 +4,7 @@ import { PLANETS, ROMAN } from './Planets'
 import Scene3D, { type SceneControls } from './Scene3D'
 import Cursor from './Cursor'
 import DropTransition from './DropTransition'
+import PlanetScene from './PlanetScene'
 
 
 /* -------------------------------- universe ------------------------------- */
@@ -17,6 +18,7 @@ export default function Universe() {
     cursor: { x: -9999, y: -9999 },
     selected: null,
     reduceMotion,
+    paused: false,
   })
   const labelRefs = useRef<(HTMLDivElement | null)[]>([])
 
@@ -25,7 +27,12 @@ export default function Universe() {
   const [hovered, setHovered] = useState<number | null>(null)
   const [frontMode, setFrontMode] = useState(false)
   const [galaxyProgress, setGalaxyProgress] = useState(0)
-  // a clicked planet queued for the drop-and-bounce → planet-page transition
+  // two-stage planet click: first click focuses the world in the orrery,
+  // a second click plays the drop-and-bounce, which lands in the immersive
+  // scene overlay
+  const [focused, setFocused] = useState<number | null>(null)
+  const [sceneIdx, setSceneIdx] = useState<number | null>(null)
+  // the focused planet queued for the drop-and-bounce → scene transition
   const [drop, setDrop] = useState<
     { index: number; x: number; y: number; r: number } | null
   >(null)
@@ -90,8 +97,11 @@ export default function Universe() {
           labelRefs={labelRefs}
           markerRef={markerRef}
           onHoverChange={setHovered}
-          onSelect={(i, screen) => setDrop({ index: i, ...screen })}
-          onEarthPick={() => {}}
+          onFocusChange={setFocused}
+          onEnterScene={(i, screen) => {
+            setDrop({ index: i, ...screen })
+            setHovered(null)
+          }}
           onReady={() => {}}
           onSunToggle={setFrontMode}
           onGalaxy={setGalaxyProgress}
@@ -216,7 +226,9 @@ export default function Universe() {
       {/* editorial masthead — tucked top-left so it never blocks the orrery */}
       <div
         className={`absolute top-7 left-7 md:top-10 md:left-12 z-30 max-w-[min(78vw,340px)] pointer-events-none transition-opacity duration-500 ${
-          drop != null || frontMode || Math.abs(galaxyProgress) > 0.25 ? 'opacity-0' : 'opacity-100'
+          drop != null || frontMode || focused != null || sceneIdx != null || Math.abs(galaxyProgress) > 0.25
+            ? 'opacity-0'
+            : 'opacity-100'
         }`}
       >
         <div
@@ -266,10 +278,13 @@ export default function Universe() {
         </div>
       </div>
 
+
       {/* corner metadata */}
       <div
         className={`absolute inset-0 z-30 pointer-events-none transition-opacity duration-700 ${
-          drop != null || frontMode || Math.abs(galaxyProgress) > 0.25 ? 'opacity-0' : 'opacity-100'
+          drop != null || frontMode || focused != null || sceneIdx != null || Math.abs(galaxyProgress) > 0.25
+            ? 'opacity-0'
+            : 'opacity-100'
         }`}
       >
         <div
@@ -293,15 +308,33 @@ export default function Universe() {
         </div>
       </div>
 
-      {/* drop-and-bounce → planet page */}
+      {/* drop-and-bounce → immersive planet scene */}
       {drop && (
         <DropTransition
           index={drop.index}
           startX={drop.x}
           startY={drop.y}
           startR={drop.r}
-          onDone={() =>
-            navigate('/world/' + PLANETS[drop.index].name.toLowerCase())
+          onDone={() => {
+            setSceneIdx(drop.index)
+            setDrop(null)
+          }}
+        />
+      )}
+
+      {/* the immersive close-up scene (atlas pauses underneath) */}
+      {sceneIdx != null && (
+        <PlanetScene
+          index={sceneIdx}
+          onEntered={() => {
+            controlsRef.current.paused = true
+          }}
+          onExitStart={() => {
+            controlsRef.current.paused = false
+          }}
+          onExited={() => setSceneIdx(null)}
+          onDossier={() =>
+            navigate('/world/' + PLANETS[sceneIdx].name.toLowerCase())
           }
         />
       )}
